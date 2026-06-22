@@ -1,0 +1,109 @@
+services:
+
+  # ─── Base de datos espacial ───────────────────────────────────────────────
+  db:
+    image: postgis/postgis:16-3.4
+    container_name: catastro_db
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-catastro}
+      POSTGRES_USER: ${POSTGRES_USER:-catastro}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-secret}
+    volumes:
+      - db_data:/var/lib/postgresql/data
+      - ./db/init:/docker-entrypoint-initdb.d   # scripts SQL de inicialización
+    ports:
+      - "5432:5432"
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-catastro} -d ${POSTGRES_DB:-catastro}"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    networks:
+      - catastro_net
+
+  # ─── Servidor GIS (WMS / WFS) ─────────────────────────────────────────────
+  geoserver:
+    image: docker.osgeo.org/geoserver:2.25.2
+    container_name: catastro_geoserver
+    restart: unless-stopped
+    depends_on:
+      db:
+        condition: service_healthy
+    environment:
+      GEOSERVER_ADMIN_USER: ${GEOSERVER_USER:-admin}
+      GEOSERVER_ADMIN_PASSWORD: ${GEOSERVER_PASSWORD:-geoserver}
+      GEOSERVER_DATA_DIR: /opt/geoserver_data
+      SKIP_DEMO_DATA: "true"
+    volumes:
+      - geoserver_data:/opt/geoserver_data
+    ports:
+      - "8080:8080"
+    networks:
+      - catastro_net
+
+  # ─── API FastAPI ──────────────────────────────────────────────────────────
+  api:
+    build:
+      context: ./api
+      dockerfile: Dockerfile
+    container_name: catastro_api
+    restart: unless-stopped
+    depends_on:
+      db:
+        condition: service_healthy
+    environment:
+      DATABASE_URL: postgresql+asyncpg://${POSTGRES_USER:-catastro}:${POSTGRES_PASSWORD:-secret}@db:5432/${POSTGRES_DB:-catastro}
+      GEOSERVER_URL: http://geoserver:8080/geoserver
+      SECRET_KEY: ${SECRET_KEY:-changeme}
+      DEBUG: ${DEBUG:-false}
+    volumes:
+      - ./api:/app                              # hot-reload en desarrollo
+    ports:
+      - "8000:8000"
+    networks:
+      - catastro_net
+
+  # ─── Frontend Vue 3 + Leaflet ─────────────────────────────────────────────
+  frontend:
+    build:
+      context: ./frontend
+      dockerfile: Dockerfile
+    container_name: catastro_frontend
+    restart: unless-stopped
+    depends_on:
+      - api
+    environment:
+      VITE_API_URL: ${VITE_API_URL:-http://localhost:8000}
+      VITE_GEOSERVER_URL: ${VITE_GEOSERVER_URL:-http://localhost:8080/geoserver}
+    volumes:
+      - ./frontend:/app
+      - /app/node_modules
+    ports:
+      - "5173:5173"
+    networks:
+      - catastro_net
+
+  # ─── Proxy reverso ────────────────────────────────────────────────────────
+  nginx:
+    image: nginx:alpine
+    container_name: catastro_nginx
+    restart: unless-stopped
+    depends_on:
+      - api
+      - frontend
+      - geoserver
+    volumes:
+      - ./nginx/nginx.conf:/etc/nginx/nginx.conf:ro
+    ports:
+      - "80:80"
+    networks:
+      - catastro_net
+
+volumes:
+  db_data:
+  geoserver_data:
+
+networks:
+  catastro_net:
+    driver: bridge
